@@ -30,18 +30,22 @@
 #   --bin            Also save the intermediate .bin file (legacy TDMS input only).
 #   --bin-only       Save .bin file only; do not convert to FITS (legacy TDMS input only).
 #   --exposures N    Process only the first N exposures.
-#   --fast           Reuse block structure from exposure 0 for all subsequent exposures.
+#   --slow           Recompute the block structure independently for every exposure.
+#                    Default is fast: block structure from exposure 0 is reused for
+#                    subsequent exposures.  If a reused structure does not match an
+#                    exposure, that exposure fails and the rest of the recording
+#                    falls back to --slow automatically.
 #   --stream         Low-memory mode: write each exposure to FITS as it is built.
-#                    Implies --fast.
 #   --dryrun         Show how inputs map to recordings and output FITS files, which
 #                    outputs would be skipped, and which .yaml metadata file (if any)
 #                    would be applied to each, without processing anything.
 #   --no-overwrite   Skip a recording if its output .fits file already exists in --outdir.
 #
 # Examples:
-#   bin2fits.py /data/myrecording.bin --fast
+#   bin2fits.py /data/myrecording.bin
 #   bin2fits.py '/data/2026-09-*.bin' --outdir /data/output --no-overwrite
-#   bin2fits.py '/data/2026-09-*.tdms' --fast   # legacy TDMS input
+#   bin2fits.py '/data/2026-09-*.tdms'          # legacy TDMS input
+#   bin2fits.py /data/myrecording.bin --slow    # force per-exposure recomputation
 
 ### TODOS:
 # DATETIME header from server
@@ -369,7 +373,15 @@ def assign_scan_indices(rows, cols, num_scans):
     return sorted_scan_idx[np.argsort(sort_order)]
 
 
-ScatterPlan = namedtuple('ScatterPlan', ['actual_rows', 'per_slice'])
+ScatterPlan = namedtuple('ScatterPlan', ['actual_rows', 'num_blocks', 'per_slice'])
+
+
+def compute_actual_rows(strow, endrow):
+    """Number of detector rows in an exposure, from its start/end row header values."""
+    actual_rows = endrow - strow + 1
+    if (endrow != strow) and (actual_rows <= 0):
+        actual_rows += HEIGHT
+    return actual_rows
 
 
 def build_exposure_cube(blocks, num_scans, strow, endrow,
@@ -378,9 +390,7 @@ def build_exposure_cube(blocks, num_scans, strow, endrow,
 
     # Compute number of detector rows based on the
     # start/end row values parsed from the frame header.
-    actual_rows = endrow - strow + 1
-    if (endrow!=strow) and (actual_rows <= 0):
-        actual_rows += HEIGHT
+    actual_rows = compute_actual_rows(strow, endrow)
 
     # Ensure the block array is C-contiguous so that downstream numpy views and
     # reshapes work correctly without implicit copies.
@@ -418,7 +428,7 @@ def build_exposure_cube(blocks, num_scans, strow, endrow,
     # The scatter plan precomputes, for every (pixel-slice, scan) combination,
     # the sorted arrays of (source block index, destination row, destination x)
     # needed to scatter pixels into the cube.  Building the plan is expensive
-    # (it calls assign_scan_indices and sorts), so in --fast mode the caller
+    # (it calls assign_scan_indices and sorts), so in fast mode (the default) the caller
     # uses the plan built for exposure 0 and skips to the scatter step below.
     if scatter_plan is None:
 
@@ -447,8 +457,10 @@ def build_exposure_cube(blocks, num_scans, strow, endrow,
                 s_entries.append((src[order], row_idx[order], x_idx[order]))
             per_slice.append(s_entries)
 
-        # Store the plan for potential reuse by subsequent exposures (--fast mode).
-        scatter_plan = ScatterPlan(actual_rows=actual_rows, per_slice=per_slice)
+        # Store the plan for potential reuse by subsequent exposures (fast mode).
+        scatter_plan = ScatterPlan(actual_rows=actual_rows,
+                                   num_blocks=blocks.shape[0],
+                                   per_slice=per_slice)
 
     # --- Scatter pixels into the cube ---
     # Use the precomputed index arrays to place each pixel directly into its
@@ -647,13 +659,34 @@ def convert_to_fits(raw_data, source_name, yaml_path, output_dir,
             # Build the 3-D pixel cube for this exposure.
             # scatter_plan controls whether the expensive per-block index
             # computation is performed:
-            #   - None  -> always compute fresh (default / non-fast mode).
-            #   - reuse -> pass the plan from exposure 0 (--fast mode).
-            # The returned scatter_plan is stored so it can be forwarded to the
-            # next iteration when fast=True.
-            exposure_cube, scatter_plan = build_exposure_cube(
-                blocks, num_scans, strow, endrow,
-                scatter_plan if fast else None, LSB_DROP)
+            #   - None  -> compute fresh (--slow mode, or first exposure in fast mode).
+            #   - reuse -> pass the plan from the last computed exposure (fast mode).
+            # Reuse is attempted only when the exposure's geometry matches the
+            # cached plan.  If the reused plan fails (IndexError) or does not
+            # match, this exposure is rebuilt with a fresh plan and the rest of
+            # the recording runs in slow mode.
+            had_plan    = scatter_plan is not None
+            plan_matches = (had_plan
+                            and scatter_plan.actual_rows == compute_actual_rows(strow, endrow)
+                            and scatter_plan.num_blocks == num_blocks)
+            use_plan = fast and plan_matches
+            try:
+                exposure_cube, scatter_plan = build_exposure_cube(
+                    blocks, num_scans, strow, endrow,
+                    scatter_plan if use_plan else None, LSB_DROP)
+            except IndexError as e:
+                if not fast:
+                    raise
+                print(f"  Warning: fast-mode plan failed on Exposure {exp_idx+1} ({e}). "
+                      f"Rebuilding this and remaining exposures in --slow mode.")
+                fast = False
+                scatter_plan = None
+                exposure_cube, scatter_plan = build_exposure_cube(
+                    blocks, num_scans, strow, endrow, None, LSB_DROP)
+            else:
+                if fast and had_plan and not plan_matches:
+                    print(f"  Note: Exposure {exp_idx+1} geometry differs from cached plan; "
+                          f"rebuilding block structure.")
 
             # Convert ADU to e- (roughly) to reduce data type; GAINFITS header gives approximate e-/ADU
             # Python division '/' returns float; '//' returns int
@@ -777,7 +810,7 @@ def process_one_recording(input_arg, args):
     Raises on failure -- the caller decides whether to isolate the failure
     (batch mode) or let it propagate (single-recording mode).
     """
-    fast   = args.fast
+    fast   = not args.slow
     stream = args.stream
 
     input_arg = input_arg.rstrip("/")
@@ -876,8 +909,12 @@ def main():
         help="Skip the first N images extensions"
     )
     parser.add_argument(
-        "--fast", action="store_true",
-        help="Reuse block structure from exposure 0 for all subsequent exposures."
+        "--slow", action="store_true",
+        help=(
+            "Recompute block structure for every exposure. Default is fast, which "
+            "reuses exposure 0's block structure and falls back to --slow for the "
+            "rest of a recording if a reused structure fails."
+        )
     )
     parser.add_argument(
         "--stream", action="store_true",
