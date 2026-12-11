@@ -140,26 +140,31 @@ A YAML file with the same basename should be in the same directory as the image 
 Convert a raw .bin acquisition to FITS:
 
 ```bash
-bin2fits path/to/basename.bin --fast  # Alongside basename.yaml
+bin2fits path/to/basename.bin  # Alongside basename.yaml
 ```
 Batch processing:
 ```bash
-bin2fits path/to/basename*.bin --fast  # Processes each matching recording with its own YAML file
-bin2fits path/to/basename*.bin --fast  --dryrun  # Summarize expected output only
+bin2fits path/to/basename*.bin  # Processes each matching recording with its own YAML file
+bin2fits path/to/basename*.bin --dryrun  # Summarize expected output only
 ```
 You can take advantage of bifrost's multiple cores:
 ```bash
-for bfile in *.bin; do bin2fits "$bfile" --fast & done  # Using '&' starts the jobs in the background on separate cores
+for bfile in *.bin; do bin2fits "$bfile" & done  # Using '&' starts the jobs in the background on separate cores
 ```
 Legacy TDMS files are also supported:
 ```bash
-bin2fits path/to/basename.tdms --fast  # Alongside basename.yaml
-bin2fits path/to/basename*.tdms --fast  # Automatically groups split TDMS files and YAML files
+bin2fits path/to/basename.tdms  # Alongside basename.yaml
+bin2fits path/to/basename*.tdms  # Automatically groups split TDMS files and YAML files
 ```
 
-Most users should use `--fast`, which assumes the raw pixel data is organized
-the same way in every exposure.  Skip it only if you're working with a file that combines images with
-different formats (e.g. some FORTH-scripted tests).
+By default, `bin2fits` runs in fast mode, which computes the block structure once
+from the first exposure and reuses it for the rest of the recording.  This assumes
+the raw pixel data is organized the same way in every exposure.  If an exposure
+doesn't match the reused structure, `bin2fits` prints a warning and rebuilds that
+exposure, and processes the remaining exposures of that recording in slow mode.
+Use `--slow` to skip fast mode entirely, e.g. when a file combines images with
+different formats (such as some FORTH-scripted tests).  Slow mode recomputes the
+block structure for every exposure, so it is slower but always correct.
 
 Next, CDS-subtract the CMOS frame data in a raw FITS file:
 
