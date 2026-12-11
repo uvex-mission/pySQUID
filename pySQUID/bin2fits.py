@@ -301,6 +301,15 @@ def tdms_to_raw(all_tdms_files, bin_path=None):
 # bin_to_fits helpers (unchanged from bin_to_fits.py)
 # ---------------------------------------------------------------------------
 
+def extract_lsb_from_int(value: int, n: int) -> int:
+    '''Convert value to binary, extract N least significant bits, return those an an int'''
+    if n < 0:
+        raise ValueError("n must be non-negative")
+    return value & ((1 << n) - 1)
+
+def get_noglo(ng_val):
+    return extract_lsb_from_int(ng_val, 5)  # NOGLO defined in the last 5 bits
+
 def get_pico_desc(pico_val):
     if pico_val is None: return "UNKNOWN"
     return " | ".join([
@@ -492,6 +501,8 @@ def build_ext_header(hdu, exp_idx, is_complete, num_scans,
             led_key, led_desc = LED_PACKED_PARAMS[name]
             h[name]    = (val & 0x3F, f'Board Param: {name} (raw word={val})')
             h[led_key] = (val >> 6,   f'{led_desc} (raw word={val})')
+        elif name == 'NOGLO':
+            h['NOGLO'] = get_noglo(val)
         elif name == "PICO_XORD":
             pico_ver = (val >> 8) & 0xFF
             x_order  = val & 0xFF
